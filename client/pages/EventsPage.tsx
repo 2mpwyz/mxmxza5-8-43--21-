@@ -45,6 +45,7 @@ import {
   type SpecialEventBooking,
   type SpecialEventInvitationSummary,
   type SpecialEventPlan,
+  type SpecialEventPlanChange,
   type SpecialEventTicket,
 } from "../lib/events";
 
@@ -193,6 +194,48 @@ const postTenantEventProposal = async (path: string, body: Record<string, unknow
   return result;
 };
 
+// The database job that applies due changes runs every 10 minutes.
+const AUTO_APPLY_GRACE_MS = 10.5 * 60 * 1000;
+
+const formatTimeLeft = (applyAt: string, now: number) => {
+  const minutes = Math.ceil((new Date(applyAt).getTime() - now) / 60000);
+  if (minutes <= 0) return "The 24-hour window has ended. The change applies within about 10 minutes.";
+  return `Applies automatically in ${Math.floor(minutes / 60)}h ${minutes % 60}m unless the hotel team responds.`;
+};
+
+const planChangeLabels: Record<string, string> = {
+  title: "Title",
+  description: "Description",
+  about: "About",
+  category: "Category",
+  starts_at: "Starts",
+  ends_at: "Ends",
+  location: "Facility",
+  expected_guests: "Guests",
+  image_url: "Poster",
+  is_private: "Private event",
+  contact_name: "Contact name",
+  contact_email: "Contact email",
+  contact_phone: "Contact phone",
+  share_manager_operations: "Share operations with manager",
+  entry_type: "Entry type",
+  entry_fee: "Entry fee",
+};
+
+const getPlanChangeDiff = (plan: SpecialEventPlan, change: SpecialEventPlanChange) => {
+  const format = (key: string, value: unknown) => {
+    if (value === null || value === undefined || value === "") return "None";
+    if (key === "starts_at" || key === "ends_at") return formatEventDate(String(value), plan.timezone);
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    return String(value);
+  };
+  return Object.entries(planChangeLabels).flatMap(([key, label]) => {
+    const before = format(key, plan[key as keyof SpecialEventPlan]);
+    const after = format(key, change.changes[key]);
+    return before === after ? [] : [{ key, label, before, after }];
+  });
+};
+
 type EventDetailState = { fromEventList?: boolean; event?: SpecialEvent; invitation?: SpecialEventInvitationSummary };
 
 const EventsPage: React.FC = () => {
@@ -241,6 +284,9 @@ const EventsPage: React.FC = () => {
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [planForm, setPlanForm] = useState<EventPlanForm>(initialPlan);
   const [editingPlanId, setEditingPlanId] = useState<string | null>(null);
+  const [planChanges, setPlanChanges] = useState<SpecialEventPlanChange[]>([]);
+  const [changeReviewMessage, setChangeReviewMessage] = useState("");
+  const [now, setNow] = useState(() => Date.now());
   const [isLoading, setIsLoading] = useState(true);
   const [isSavingPlan, setIsSavingPlan] = useState(false);
   const [retryingBookingId, setRetryingBookingId] = useState<string | null>(null);
@@ -269,6 +315,8 @@ const EventsPage: React.FC = () => {
       setBookedEvents([]);
       setTickets([]);
       setPlans([]);
+      setPlanChanges([]);
+      setChangeReviewMessage("");
       setLinkedEvents([]);
       setIncomingInvitations([]);
       setOwnedInvitations([]);
@@ -281,7 +329,7 @@ const EventsPage: React.FC = () => {
 
     setIsSignedIn(true);
     setCurrentUserId(userId);
-    const [profileResult, favoritesResult, bookingsResult, plansResult, staffResult, facilitiesResult, proposalQueueResult, invitationsResult, incomingInvitationsResult] = await Promise.all([
+    const [profileResult, favoritesResult, bookingsResult, plansResult, staffResult, facilitiesResult, proposalQueueResult, invitationsResult, incomingInvitationsResult, planChangesResult] = await Promise.all([
       supabase.from("user_profiles").select("role,first_name,last_name,email,phone").eq("user_id", userId).maybeSingle(),
       supabase.from("special_event_favorites").select("event_id").eq("user_id", userId),
       supabase.from("special_event_bookings").select("*").eq("user_id", userId).eq("organization_id", tenant.organizationId).order("created_at", { ascending: false }),
@@ -291,6 +339,7 @@ const EventsPage: React.FC = () => {
       supabase.from("special_event_plans").select("*").eq("organization_id", tenant.organizationId).in("status", ["submitted", "scheduled"]).order("created_at", { ascending: true }),
       supabase.from("special_event_invitations").select("id,event_plan_id,event_id,invitee_email,created_by,status").eq("created_by", userId).order("created_at", { ascending: false }),
       supabase.rpc("get_my_special_event_invitations"),
+      supabase.from("special_event_plan_changes").select("*").eq("organization_id", tenant.organizationId).order("created_at", { ascending: false }),
     ]);
 
     if (profileResult.error) throw profileResult.error;
@@ -333,6 +382,9 @@ const EventsPage: React.FC = () => {
     setBookedEvents((bookedEventsResult.data || []) as SpecialEvent[]);
     setTickets((ticketResult.data || []) as SpecialEventTicket[]);
     setPlans((plansResult.data || []) as SpecialEventPlan[]);
+    if (planChangesResult.error) console.error("Unable to load event changes", planChangesResult.error);
+    setPlanChanges((planChangesResult.data || []) as SpecialEventPlanChange[]);
+    setNow(Date.now());
     setOwnedInvitations((invitationsResult.data || []) as SpecialEventInvitationRow[]);
     const receivedInvitations = (incomingInvitationsResult.data || []) as SpecialEventInvitationSummary[];
     setIncomingInvitations(receivedInvitations);
@@ -464,6 +516,20 @@ const EventsPage: React.FC = () => {
       void proposalChannel.unsubscribe();
     };
   }, [tenantLoading, tenant?.organizationId]);
+
+  useEffect(() => {
+    const pending = planChanges.filter((change) => change.status === "pending");
+    if (!pending.length) return;
+    const ticker = window.setInterval(() => setNow(Date.now()), 30000);
+    const nextReload = Math.min(...pending
+      .map((change) => new Date(change.apply_at).getTime() + AUTO_APPLY_GRACE_MS)
+      .filter((time) => time > Date.now()));
+    const reload = Number.isFinite(nextReload) ? window.setTimeout(() => void loadEvents(), nextReload - Date.now()) : undefined;
+    return () => {
+      window.clearInterval(ticker);
+      window.clearTimeout(reload);
+    };
+  }, [planChanges]);
 
   const eventCategories = useMemo(() => {
     const categories = events.map((event) => event.category).filter((category): category is string => Boolean(category));
@@ -664,6 +730,23 @@ const EventsPage: React.FC = () => {
     setShowCheckout(true);
   };
 
+  const getPendingChange = (planId: string) => planChanges.find((change) => change.plan_id === planId && change.status === "pending");
+
+  const withPendingChange = (plan: SpecialEventPlan) => {
+    const pending = plan.status === "scheduled" ? getPendingChange(plan.id) : undefined;
+    return pending ? { ...plan, ...pending.changes } as SpecialEventPlan : plan;
+  };
+
+  const editingPlan = plans.find((plan) => plan.id === editingPlanId);
+  const isEditingApprovedPlan = editingPlan?.status === "scheduled";
+  const isEntryFeeLocked = Boolean(isEditingApprovedPlan && editingPlan?.special_event_id);
+
+  const cancelPlanEdit = () => {
+    setEditingPlanId(null);
+    setPlanForm(initialPlan);
+    void loadAccountData();
+  };
+
   const submitPlan = async () => {
     if (!requireAuth()) return;
     if (!planForm.title.trim() || !planForm.eventDate || !planForm.facilityId || !planForm.expectedGuests || !planForm.contactName.trim() || !planForm.contactEmail.trim() || (planForm.entryType === "paid" && Number(planForm.entryFee) <= 0)) {
@@ -703,7 +786,9 @@ const EventsPage: React.FC = () => {
       pendingPlanScrollId.current = result.planId;
       setEditingPlanId(null);
       setPlanForm(initialPlan);
-      setNotice("Your event proposal has been sent to the hotel team for review.");
+      setNotice(isEditingApprovedPlan
+        ? "Your changes were sent to the hotel team. They apply automatically after 24 hours unless declined."
+        : "Your event proposal has been sent to the hotel team for review.");
       setActiveTab("my-events");
       try {
         await loadUserData(authData.user.id);
@@ -809,9 +894,10 @@ const EventsPage: React.FC = () => {
     else await loadEvents();
   };
 
-  const editPlan = (plan: SpecialEventPlan) => {
+  const editPlan = (savedPlan: SpecialEventPlan) => {
+    const plan = withPendingChange(savedPlan);
     setEditingPlanId(plan.id);
-    setPlanForm({ title: plan.title, about: plan.about || "", eventDate: plan.event_date, startTime: plan.starts_at ? timeInEventZone(plan.starts_at, plan.timezone) : "09:00", endTime: plan.ends_at ? timeInEventZone(plan.ends_at, plan.timezone) : "12:00", facilityId: plan.facility_id || "", category: plan.category || "Social Gathering", expectedGuests: String(plan.expected_guests), entryType: plan.entry_type, entryFee: plan.entry_type === "paid" ? String(plan.entry_fee) : "", description: plan.description || "", imageUrl: plan.image_url || "", contactName: plan.contact_name || "", contactEmail: plan.contact_email || "", contactPhone: plan.contact_phone || "", isPrivate: plan.is_private, shareManagerOperations: plan.share_manager_operations });
+    setPlanForm({ title: plan.title, about: plan.about || "", eventDate: plan.starts_at ? dateTimeInputInEventZone(plan.starts_at, plan.timezone).slice(0, 10) : plan.event_date, startTime: plan.starts_at ? timeInEventZone(plan.starts_at, plan.timezone) : "09:00", endTime: plan.ends_at ? timeInEventZone(plan.ends_at, plan.timezone) : "12:00", facilityId: plan.facility_id || "", category: plan.category || "Social Gathering", expectedGuests: String(plan.expected_guests), entryType: plan.entry_type, entryFee: plan.entry_type === "paid" ? String(plan.entry_fee) : "", description: plan.description || "", imageUrl: plan.image_url || "", contactName: plan.contact_name || "", contactEmail: plan.contact_email || "", contactPhone: plan.contact_phone || "", isPrivate: plan.is_private, shareManagerOperations: plan.share_manager_operations });
     setActiveTab("my-events");
     setShouldScrollToQuickCreation(true);
   };
@@ -907,6 +993,27 @@ const EventsPage: React.FC = () => {
     await loadEvents();
   };
 
+  const reviewPlanChange = async (change: SpecialEventPlanChange, action: "approve" | "decline") => {
+    if (!requireAuth() || !canManageEvents) return;
+    setIsSavingPlan(true);
+    setChangeReviewMessage("");
+    try {
+      // The proposer can revise a pending change after this page loaded.
+      const { data: latest, error } = await supabase.from("special_event_plan_changes").select("updated_at").eq("id", change.id).maybeSingle();
+      if (error) throw error;
+      if (latest?.updated_at !== change.updated_at) {
+        setChangeReviewMessage("The proposer updated this change. Check the latest version before deciding.");
+      } else {
+        await postTenantEventProposal("change-review", { changeId: change.id, action });
+        setChangeReviewMessage(action === "approve" ? "Change approved and now live." : "Change declined.");
+      }
+    } catch (error) {
+      setChangeReviewMessage(error instanceof Error ? error.message : "The event change could not be reviewed.");
+    }
+    await loadEvents();
+    setIsSavingPlan(false);
+  };
+
   const retryBookingPayment = async (bookingId: string) => {
     setRetryingBookingId(bookingId);
     setNotice("");
@@ -946,6 +1053,43 @@ const EventsPage: React.FC = () => {
   const saveEventAbout = async (eventId: string, text: string) => {
     if (!currentUserId || !tenant) return;
     const about = text.trim() || null;
+    const savedPlan = plans.find((plan) => plan.special_event_id === eventId);
+    if (savedPlan) {
+      const plan = withPendingChange(savedPlan);
+      if (plan.status !== "scheduled" || !plan.starts_at || new Date(plan.starts_at).getTime() <= Date.now()) {
+        setNotice("This event can no longer be edited.");
+        return;
+      }
+      try {
+        await postTenantEventProposal("submit", {
+          target_plan_id: plan.id,
+          proposal_title: plan.title,
+          proposal_description: plan.description,
+          proposal_about: about,
+          proposal_category: plan.category,
+          proposal_starts_at: plan.starts_at,
+          proposal_ends_at: plan.ends_at,
+          proposal_timezone: plan.timezone,
+          proposal_facility_id: plan.facility_id,
+          proposal_expected_guests: plan.expected_guests,
+          proposal_contact_name: plan.contact_name,
+          proposal_contact_email: plan.contact_email,
+          proposal_contact_phone: plan.contact_phone,
+          proposal_image_url: plan.image_url,
+          proposal_is_private: plan.is_private,
+          proposal_entry_type: plan.entry_type,
+          proposal_entry_fee: Number(plan.entry_fee),
+          proposal_share_manager_operations: plan.share_manager_operations,
+        });
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : "We could not send your change for approval.");
+        return;
+      }
+      setAboutDraft(null);
+      setNotice("Your change was sent to the hotel team. It applies automatically after 24 hours unless declined.");
+      await loadAccountData();
+      return;
+    }
     const { error } = await supabase.from("special_events").update({ about }).eq("id", eventId).eq("created_by", currentUserId).eq("organization_id", tenant.organizationId);
     if (error) {
       setNotice("We could not save the about section.");
@@ -1017,8 +1161,12 @@ const EventsPage: React.FC = () => {
                 <section className="mt-8 border-t pt-6">
                   <div className="mb-3 flex items-center justify-between gap-3">
                     <h2 className="text-xl font-semibold text-sheraton-navy-text">About this event</h2>
-                    {isEventCreator && aboutDraft?.eventId !== event.id && <Button variant="outline" size="sm" onClick={() => setAboutDraft({ eventId: event.id, text: aboutText || "" })}>Edit</Button>}
+                    {isEventCreator && aboutDraft?.eventId !== event.id && <Button variant="outline" size="sm" onClick={() => {
+                      const plan = plans.find((item) => item.special_event_id === event.id);
+                      setAboutDraft({ eventId: event.id, text: (plan ? withPendingChange(plan).about : aboutText) || "" });
+                    }}>Edit</Button>}
                   </div>
+                  {isEventCreator && plans.filter((plan) => plan.special_event_id === event.id).map((plan) => <React.Fragment key={plan.id}>{renderPlanChangeStatus(plan.id)}</React.Fragment>)}
                   {isEventCreator && aboutDraft?.eventId === event.id ? (
                     <div className="space-y-3">
                       <Textarea rows={8} value={aboutDraft.text} onChange={(change) => setAboutDraft({ eventId: event.id, text: change.target.value })} placeholder="Describe the event for guests" />
@@ -1037,6 +1185,57 @@ const EventsPage: React.FC = () => {
           <Button variant="outline" className="mt-6" onClick={goBackToEvents}><ArrowLeft className="mr-2 h-4 w-4" />Back to events</Button>
         </div>
       </div>
+    );
+  };
+
+  const renderPlanChangeStatus = (planId: string) => {
+    const change = planChanges.find((item) => item.plan_id === planId);
+    if (!change || change.status === "approved" || change.status === "auto_applied") return null;
+    return (
+      <div className="mb-4 rounded-md bg-amber-50 dark:bg-amber-950/40 p-3 text-sm text-amber-900 dark:text-amber-100">
+        {change.status === "pending" ? (
+          <><p className="font-medium">Change awaiting approval</p><p>{formatTimeLeft(change.apply_at, now)}</p></>
+        ) : (
+          <p>{change.status === "declined" ? "Your last change was declined." : "Your last change could not be applied."}{change.review_note ? ` ${change.review_note}` : ""}</p>
+        )}
+      </div>
+    );
+  };
+
+  const renderChangeReviewQueue = () => {
+    if (activeTab !== "my-events" || !canManageEvents) return null;
+    const pending = planChanges.filter((change) => change.status === "pending");
+    if (!pending.length && !changeReviewMessage) return null;
+    return (
+      <section className="space-y-4 rounded-xl border border-sheraton-gold/40 bg-card p-5 shadow-sm">
+        <h4 className="text-lg font-semibold text-sheraton-navy-text">Changes to approved events</h4>
+        {changeReviewMessage && <p role="status" className="rounded-md bg-sheraton-gold/20 p-3 text-sm text-sheraton-navy-text">{changeReviewMessage}</p>}
+        {pending.map((change) => {
+          const plan = scheduledProposals.find((item) => item.id === change.plan_id);
+          return (
+            <article key={change.id} className="space-y-3 rounded-lg border p-4">
+              <div>
+                <h5 className="font-semibold text-sheraton-navy-text">{plan?.title || String(change.changes.title)}</h5>
+                <p className="text-sm text-muted-foreground">{formatTimeLeft(change.apply_at, now)}</p>
+              </div>
+              {plan && <dl className="space-y-2 text-sm">{getPlanChangeDiff(plan, change).map((item) => (
+                <div key={item.key}>
+                  <dt className="font-medium text-sheraton-navy-text">{item.label}</dt>
+                  {item.key === "image_url" ? (
+                    <dd>{change.changes.image_url ? <img src={String(change.changes.image_url)} alt="Proposed poster" className="mt-1 h-32 rounded-md object-contain" /> : "Poster removed"}</dd>
+                  ) : (
+                    <dd className="whitespace-pre-line break-words text-muted-foreground"><span className="line-through">{item.before}</span> → <span className="text-foreground">{item.after}</span></dd>
+                  )}
+                </div>
+              ))}</dl>}
+              <div className="flex gap-2">
+                <Button size="sm" onClick={() => void reviewPlanChange(change, "approve")} disabled={isSavingPlan || !plan}>Approve</Button>
+                <Button size="sm" variant="outline" onClick={() => void reviewPlanChange(change, "decline")} disabled={isSavingPlan}>Decline</Button>
+              </div>
+            </article>
+          );
+        })}
+      </section>
     );
   };
 
@@ -1101,17 +1300,18 @@ const EventsPage: React.FC = () => {
         const review = getProposalReviewForm(plan);
         return <article key={plan.id} className="space-y-4 rounded-lg border p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><h5 className="font-semibold text-sheraton-navy-text">{plan.title}</h5><p className="text-sm text-muted-foreground">{plan.contact_name} · <a className="underline" href={`mailto:${plan.contact_email}`}>{plan.contact_email}</a>{plan.contact_phone && <> · {plan.contact_phone}</>}</p><p className="mt-1 text-sm text-muted-foreground">Requested: {plan.location} · {plan.expected_guests} guests · {plan.starts_at ? formatEventDate(plan.starts_at, plan.timezone) : plan.event_date}</p>{plan.is_private && <Badge variant="outline" className="mt-2">Private proposal</Badge>}</div></div><div className="grid gap-3 md:grid-cols-2"><Input aria-label="Suggested event title" value={review.title} onChange={(event) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), title: event.target.value } }))} placeholder="Suggested title" /><Input aria-label="Suggested event category" value={review.category} onChange={(event) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), category: event.target.value } }))} placeholder="Category" /><Input aria-label="Suggested start time" type="datetime-local" value={review.startsAt} onChange={(event) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), startsAt: event.target.value } }))} /><Input aria-label="Suggested end time" type="datetime-local" value={review.endsAt} onChange={(event) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), endsAt: event.target.value } }))} /><Select value={review.facilityId} onValueChange={(facilityId) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), facilityId } }))}><SelectTrigger><SelectValue placeholder="Suggested facility" /></SelectTrigger><SelectContent>{facilities.map((facility) => <SelectItem key={facility.id} value={facility.id}>{facility.name}</SelectItem>)}</SelectContent></Select><Input aria-label="Suggested guest capacity" type="number" min="1" value={review.expectedGuests} onChange={(event) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), expectedGuests: event.target.value } }))} placeholder="Guest capacity" /><Textarea className="md:col-span-2" value={review.description} onChange={(event) => setProposalReviewForms((forms) => ({ ...forms, [plan.id]: { ...getProposalReviewForm(plan), description: event.target.value } }))} placeholder="Suggested event description" /><Textarea className="md:col-span-2" value={proposalReviewNotes[plan.id] || ""} onChange={(event) => setProposalReviewNotes((notes) => ({ ...notes, [plan.id]: event.target.value }))} placeholder="Message for the proposer" /></div><div className="flex flex-wrap gap-2"><Button onClick={() => void reviewProposal(plan, "approve")} disabled={isSavingPlan}>Approve and schedule</Button><Button variant="outline" onClick={() => void reviewProposal(plan, "suggest_changes")} disabled={isSavingPlan}>Suggest changes</Button><Button variant="destructive" onClick={() => void reviewProposal(plan, "decline")} disabled={isSavingPlan}>Decline proposal</Button></div></article>;
       })}</section>}
+      {renderChangeReviewQueue()}
       {activeTab === "my-events" && canManageEvents && <section className="space-y-3 rounded-xl bg-card p-5 shadow-sm"><div><h4 className="text-lg font-semibold text-sheraton-navy-text">Scheduled proposals</h4><p className="text-sm text-muted-foreground">Only the hotel can publish eligible public proposals in Hotel Events.</p></div>{scheduledProposals.map((plan) => <div key={plan.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4"><div><p className="font-medium text-sheraton-navy-text">{plan.title}</p><p className="text-sm text-muted-foreground">{plan.is_private ? "Private · not eligible for public listing" : plan.published_at ? "Published in Hotel Events" : "Approved · awaiting optional publication"}</p></div>{!plan.is_private && !plan.published_at && <Button onClick={() => void publishProposal(plan)} disabled={isSavingPlan}>Publish to Hotel Events</Button>}</div>)}</section>}
       <div className="grid md:grid-cols-2 gap-4">
         {activeTab === "my-tickets" && bookings.map((booking) => {
           const event = getEvent(booking.event_id);
           return <div key={booking.id} className="bg-card rounded-lg shadow-md p-6"><div className="flex items-center justify-between mb-4"><h4 className="font-semibold text-sheraton-navy-text">{event?.title || `Event booking ${booking.order_number}`}</h4><Badge variant={booking.status === "confirmed" ? "default" : "secondary"}>{booking.status}</Badge></div><div className="flex items-center text-sm text-muted-foreground mb-2"><Calendar className="h-4 w-4 mr-2" />{event ? formatEventDay(event.starts_at, event.timezone) : "Date pending"}</div><p className="text-sm text-muted-foreground mb-4">{booking.quantity} ticket{booking.quantity === 1 ? "" : "s"} • {Number(booking.total_amount) === 0 ? "Free registration" : booking.payment_status}</p>{booking.status === "pending" && booking.payment_status === "pending" && booking.expires_at && new Date(booking.expires_at).getTime() > Date.now() && <Button className="mb-3" onClick={() => void retryBookingPayment(booking.id)} disabled={retryingBookingId !== null}>{retryingBookingId === booking.id ? "Opening secure checkout…" : "Continue payment"}</Button>}{booking.payment_status === "manual_review" && <p className="mb-3 text-sm text-amber-700 dark:text-amber-300">Payment is verified and being reviewed by the event team.</p>}{tickets.filter((ticket) => ticket.booking_id === booking.id).map((ticket) => <div key={ticket.id} className="mb-4 rounded-lg border p-3"><div className="flex items-center gap-3"><TicketQr token={ticket.ticket_token} size={112} /><div><p className="font-medium text-sheraton-navy-text">Ticket {ticket.ticket_number}</p><p className="text-sm text-muted-foreground">{ticket.status === "checked_in" ? "Checked in" : ticket.status}</p><p className="break-all text-xs text-muted-foreground">{ticket.ticket_token}</p><Button variant="outline" size="sm" onClick={() => void copyText(ticket.ticket_token)}>Copy ticket code</Button></div></div></div>)}<div className="flex gap-2"><Button variant="outline" size="sm" onClick={() => setActiveTab("browse")}>View Event</Button><Button variant="outline" size="sm" onClick={() => void copyText(booking.confirmation_number)}><Share2 className="h-4 w-4" /></Button></div></div>;
         })}
-        {activeTab === "my-events" && plans.map((plan) => <div key={plan.id} ref={(element) => { if (element) planCardRefs.current.set(plan.id, element); else planCardRefs.current.delete(plan.id); }} className={`rounded-lg shadow-md overflow-hidden border ${plan.is_private && plan.status === "scheduled" ? "border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40" : "border-border bg-card"}`}><div className="p-6">{plan.image_url && <img src={plan.image_url} alt={plan.title} loading="lazy" className="mb-4 h-40 w-full rounded-lg object-cover" />}<div className="flex items-center justify-between mb-4"><h4 className="font-semibold text-sheraton-navy-text">{plan.title}</h4><div className="flex gap-2"><Badge variant={plan.status === "scheduled" ? "default" : "secondary"}>{plan.status === "changes_requested" ? "Changes requested" : plan.status}</Badge>{plan.is_private && <Badge variant="outline">Private event</Badge>}{plan.published_at && <Badge variant="outline">Published in Hotel Events</Badge>}</div></div><div className="flex items-center text-sm text-muted-foreground mb-2"><Calendar className="h-4 w-4 mr-2" />{plan.starts_at ? formatEventDate(plan.starts_at, plan.timezone) : plan.event_date}</div><p className="text-sm text-muted-foreground mb-2">{plan.location} • {plan.expected_guests} expected guests</p><p className="mb-4 text-sm font-medium text-sheraton-navy-text">Entry: {formatEntry(plan.entry_fee, plan.entry_currency)}</p>{plan.manager_note && <p className="mb-4 rounded-md bg-amber-50 dark:bg-amber-950/40 p-3 text-sm text-amber-900 dark:text-amber-100">Hotel team: {plan.manager_note}</p>}{plan.status === "scheduled" && !plan.is_private && <Button variant="outline" size="sm" className="mb-4" onClick={() => void shareEvent(plan)}><Share2 className="mr-2 h-4 w-4" />Share event</Button>}{plan.status === "scheduled" && plan.is_private && <section className="mb-4 space-y-3 rounded-lg border border-violet-200 dark:border-violet-800 bg-card/80 p-4"><h5 className="font-medium text-sheraton-navy-text">Invite guests</h5><div className="flex flex-col gap-2 sm:flex-row"><Input type="email" value={inviteEmails[plan.id] || ""} onChange={(event) => setInviteEmails((emails) => ({ ...emails, [plan.id]: event.target.value }))} placeholder="Guest email address" /><Button onClick={() => void createPrivateInvitation(plan)} disabled={isSavingPlan}><Mail className="mr-2 h-4 w-4" />Create invitation</Button></div>{createdInviteLinks[plan.id] && <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void copyInviteLink(plan.id)}><Copy className="mr-2 h-4 w-4" />Copy invite link</Button><a className="inline-flex items-center justify-center rounded-md border px-3 py-2 text-sm font-medium" href={`mailto:${encodeURIComponent(inviteEmails[plan.id] || ownedInvitations.find((invitation) => invitation.event_plan_id === plan.id && invitation.status === "pending")?.invitee_email || "")}?subject=${encodeURIComponent(`Invitation: ${plan.title}`)}&body=${encodeURIComponent(`You are invited to ${plan.title}. Accept or decline here: ${createdInviteLinks[plan.id]}`)}`}><Mail className="mr-2 h-4 w-4" />Email invitation</a></div>}{ownedInvitations.filter((invitation) => invitation.event_plan_id === plan.id).map((invitation) => <p key={invitation.id} className="text-sm text-muted-foreground">{invitation.invitee_email} · {invitation.status}</p>)}</section>}{plan.status === "changes_requested" && <div className="mb-4 rounded-md bg-amber-50 dark:bg-amber-950/40 p-3 text-sm text-amber-900 dark:text-amber-100"><p className="font-medium">Hotel suggested</p><p>{plan.suggested_title || plan.title} · {plan.suggested_category || plan.category} · {plan.suggested_facility_id ? facilities.find((facility) => facility.id === plan.suggested_facility_id)?.name : plan.location} · {plan.suggested_expected_guests || plan.expected_guests} guests</p>{plan.suggested_starts_at && <p>{formatEventDate(plan.suggested_starts_at, plan.timezone)}{plan.suggested_ends_at ? ` – ${timeInEventZone(plan.suggested_ends_at, plan.timezone)}` : ""}</p>}{plan.suggested_description && <p className="mt-1">{plan.suggested_description}</p>}</div>}{plan.description && <p className="text-sm text-muted-foreground mb-4">{plan.description}</p>}<div className="flex flex-wrap gap-2">{plan.status === "changes_requested" && <><Button size="sm" onClick={() => void respondToProposal(plan, true)} disabled={isSavingPlan}>Accept suggested changes</Button><Button variant="outline" size="sm" onClick={() => void respondToProposal(plan, false)} disabled={isSavingPlan}>Decline changes</Button></>}{plan.status === "scheduled" && plan.special_event_id && <Button variant="outline" size="sm" onClick={() => navigate(`/events/operations/${plan.special_event_id}`)}>Event Operations</Button>}{plan.status === "submitted" && <><Button variant="outline" size="sm" onClick={() => editPlan(plan)}>Edit proposal</Button><Button variant="outline" size="sm" onClick={() => void deletePlan(plan.id)}>Withdraw</Button></>}</div></div></div>)}
+        {activeTab === "my-events" && plans.map((plan) => <div key={plan.id} ref={(element) => { if (element) planCardRefs.current.set(plan.id, element); else planCardRefs.current.delete(plan.id); }} className={`rounded-lg shadow-md overflow-hidden border ${plan.is_private && plan.status === "scheduled" ? "border-violet-300 dark:border-violet-800 bg-violet-50 dark:bg-violet-950/40" : "border-border bg-card"}`}><div className="p-6">{plan.image_url && <img src={plan.image_url} alt={plan.title} loading="lazy" className="mb-4 h-40 w-full rounded-lg object-cover" />}<div className="flex items-center justify-between mb-4"><h4 className="font-semibold text-sheraton-navy-text">{plan.title}</h4><div className="flex gap-2"><Badge variant={plan.status === "scheduled" ? "default" : "secondary"}>{plan.status === "changes_requested" ? "Changes requested" : plan.status}</Badge>{plan.is_private && <Badge variant="outline">Private event</Badge>}{plan.published_at && <Badge variant="outline">Published in Hotel Events</Badge>}</div></div><div className="flex items-center text-sm text-muted-foreground mb-2"><Calendar className="h-4 w-4 mr-2" />{plan.starts_at ? formatEventDate(plan.starts_at, plan.timezone) : plan.event_date}</div><p className="text-sm text-muted-foreground mb-2">{plan.location} • {plan.expected_guests} expected guests</p><p className="mb-4 text-sm font-medium text-sheraton-navy-text">Entry: {formatEntry(plan.entry_fee, plan.entry_currency)}</p>{renderPlanChangeStatus(plan.id)}{plan.manager_note && <p className="mb-4 rounded-md bg-amber-50 dark:bg-amber-950/40 p-3 text-sm text-amber-900 dark:text-amber-100">Hotel team: {plan.manager_note}</p>}{plan.status === "scheduled" && !plan.is_private && <Button variant="outline" size="sm" className="mb-4" onClick={() => void shareEvent(plan)}><Share2 className="mr-2 h-4 w-4" />Share event</Button>}{plan.status === "scheduled" && plan.is_private && <section className="mb-4 space-y-3 rounded-lg border border-violet-200 dark:border-violet-800 bg-card/80 p-4"><h5 className="font-medium text-sheraton-navy-text">Invite guests</h5><div className="flex flex-col gap-2 sm:flex-row"><Input type="email" value={inviteEmails[plan.id] || ""} onChange={(event) => setInviteEmails((emails) => ({ ...emails, [plan.id]: event.target.value }))} placeholder="Guest email address" /><Button onClick={() => void createPrivateInvitation(plan)} disabled={isSavingPlan}><Mail className="mr-2 h-4 w-4" />Create invitation</Button></div>{createdInviteLinks[plan.id] && <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void copyInviteLink(plan.id)}><Copy className="mr-2 h-4 w-4" />Copy invite link</Button><a className="inline-flex items-center justify-center rounded-md border px-3 py-2 text-sm font-medium" href={`mailto:${encodeURIComponent(inviteEmails[plan.id] || ownedInvitations.find((invitation) => invitation.event_plan_id === plan.id && invitation.status === "pending")?.invitee_email || "")}?subject=${encodeURIComponent(`Invitation: ${plan.title}`)}&body=${encodeURIComponent(`You are invited to ${plan.title}. Accept or decline here: ${createdInviteLinks[plan.id]}`)}`}><Mail className="mr-2 h-4 w-4" />Email invitation</a></div>}{ownedInvitations.filter((invitation) => invitation.event_plan_id === plan.id).map((invitation) => <p key={invitation.id} className="text-sm text-muted-foreground">{invitation.invitee_email} · {invitation.status}</p>)}</section>}{plan.status === "changes_requested" && <div className="mb-4 rounded-md bg-amber-50 dark:bg-amber-950/40 p-3 text-sm text-amber-900 dark:text-amber-100"><p className="font-medium">Hotel suggested</p><p>{plan.suggested_title || plan.title} · {plan.suggested_category || plan.category} · {plan.suggested_facility_id ? facilities.find((facility) => facility.id === plan.suggested_facility_id)?.name : plan.location} · {plan.suggested_expected_guests || plan.expected_guests} guests</p>{plan.suggested_starts_at && <p>{formatEventDate(plan.suggested_starts_at, plan.timezone)}{plan.suggested_ends_at ? ` – ${timeInEventZone(plan.suggested_ends_at, plan.timezone)}` : ""}</p>}{plan.suggested_description && <p className="mt-1">{plan.suggested_description}</p>}</div>}{plan.description && <p className="text-sm text-muted-foreground mb-4">{plan.description}</p>}<div className="flex flex-wrap gap-2">{plan.status === "changes_requested" && <><Button size="sm" onClick={() => void respondToProposal(plan, true)} disabled={isSavingPlan}>Accept suggested changes</Button><Button variant="outline" size="sm" onClick={() => void respondToProposal(plan, false)} disabled={isSavingPlan}>Decline changes</Button></>}{plan.status === "scheduled" && plan.special_event_id && <Button variant="outline" size="sm" onClick={() => navigate(`/events/operations/${plan.special_event_id}`)}>Event Operations</Button>}{plan.status === "scheduled" && plan.starts_at && new Date(plan.starts_at).getTime() > Date.now() && <Button variant="outline" size="sm" onClick={() => editPlan(plan)}>{getPendingChange(plan.id) ? "Edit pending change" : "Edit event"}</Button>}{plan.status === "submitted" && <><Button variant="outline" size="sm" onClick={() => editPlan(plan)}>Edit proposal</Button><Button variant="outline" size="sm" onClick={() => void deletePlan(plan.id)}>Withdraw</Button></>}</div></div></div>)}
       </div>
       {activeTab === "my-events" && (
         <div ref={quickEventCreationRef} className="scroll-mt-6">
-          <div className="bg-card rounded-lg shadow-md p-6"><h4 className="text-lg font-semibold text-sheraton-navy-text mb-4">Quick Event Creation</h4><div className="grid md:grid-cols-2 gap-4"><div><label className="block text-sm font-medium mb-2">Event Title</label><Input value={planForm.title} onChange={(event) => setPlanForm((form) => ({ ...form, title: event.target.value }))} placeholder="Enter event name" /></div><div><label className="block text-sm font-medium mb-2">Event date</label><Input type="date" value={planForm.eventDate} onChange={(event) => setPlanForm((form) => ({ ...form, eventDate: event.target.value }))} /></div><div><label className="block text-sm font-medium mb-2">Start time</label><Input type="time" value={planForm.startTime} onChange={(event) => setPlanForm((form) => ({ ...form, startTime: event.target.value }))} /></div><div><label className="block text-sm font-medium mb-2">End time</label><Input type="time" value={planForm.endTime} onChange={(event) => setPlanForm((form) => ({ ...form, endTime: event.target.value }))} /></div><div><label className="block text-sm font-medium mb-2">Event category</label><Input value={planForm.category} onChange={(event) => setPlanForm((form) => ({ ...form, category: event.target.value }))} placeholder="e.g. Conference, Celebration" /></div><div><label className="block text-sm font-medium mb-2">Hotel facility</label><Select value={planForm.facilityId} onValueChange={(facilityId) => setPlanForm((form) => ({ ...form, facilityId }))}><SelectTrigger><SelectValue placeholder="Choose a venue facility" /></SelectTrigger><SelectContent>{facilities.map((facility) => <SelectItem key={facility.id} value={facility.id}>{facility.name}</SelectItem>)}</SelectContent></Select></div><div><label className="block text-sm font-medium mb-2">Expected guests</label><Input type="number" min="1" value={planForm.expectedGuests} onChange={(event) => setPlanForm((form) => ({ ...form, expectedGuests: event.target.value }))} placeholder="Number of guests" /></div><div className="flex items-center gap-5 rounded-md border p-3"><label className="flex items-center gap-2"><input type="radio" name="event-entry-type" checked={planForm.entryType === "free"} onChange={() => setPlanForm((form) => ({ ...form, entryType: "free", entryFee: "" }))} />Free entry</label><label className="flex items-center gap-2"><input type="radio" name="event-entry-type" checked={planForm.entryType === "paid"} onChange={() => setPlanForm((form) => ({ ...form, entryType: "paid" }))} />Paid entry</label></div>{planForm.entryType === "paid" && <div><label className="block text-sm font-medium mb-2">Entry fee (UGX)</label><Input type="number" min="0.01" step="0.01" value={planForm.entryFee} onChange={(event) => setPlanForm((form) => ({ ...form, entryFee: event.target.value }))} placeholder="Amount per attendee" /></div>}<div><label className="block text-sm font-medium mb-2">Proposer name</label><Input value={planForm.contactName} onChange={(event) => setPlanForm((form) => ({ ...form, contactName: event.target.value }))} placeholder="Your name" required /></div><div><label className="block text-sm font-medium mb-2">Contact email</label><Input type="email" value={planForm.contactEmail} onChange={(event) => setPlanForm((form) => ({ ...form, contactEmail: event.target.value }))} placeholder="you@example.com" required /></div><div><label className="block text-sm font-medium mb-2">Contact phone</label><Input type="tel" value={planForm.contactPhone} onChange={(event) => setPlanForm((form) => ({ ...form, contactPhone: event.target.value }))} placeholder="Phone number" /></div><div className="md:col-span-2"><label className="block text-sm font-medium mb-2">Event Description</label><Textarea value={planForm.description} onChange={(event) => setPlanForm((form) => ({ ...form, description: event.target.value }))} placeholder="Describe your event" /></div><div className="md:col-span-2"><label className="block text-sm font-medium mb-2">About this event</label><Textarea rows={6} value={planForm.about} onChange={(event) => setPlanForm((form) => ({ ...form, about: event.target.value }))} placeholder="More detail shown on the event page" /></div><div className="md:col-span-2"><label className="block text-sm font-medium mb-2">Event poster (optional)</label><Input type="file" accept="image/*" disabled={isUploading} onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void uploadPlanImage(file); event.currentTarget.value = ""; }} />{isUploading && <p className="mt-1 text-sm text-muted-foreground">Uploading poster…</p>}{planForm.imageUrl && <img src={planForm.imageUrl} alt="Event poster preview" className="mt-3 h-40 w-full rounded-lg object-cover" />}</div><div className="md:col-span-2 space-y-3"><div className="flex items-center justify-between"><div><span className="text-sm font-medium">Private event</span><p className="text-xs text-muted-foreground">Private events stay out of Hotel Events.</p></div><Switch checked={planForm.isPrivate} onCheckedChange={(checked) => setPlanForm((form) => ({ ...form, isPrivate: checked }))} /></div><div className="flex items-center justify-between"><div><span className="text-sm font-medium">Give the hotel manager Operations access</span><p className="text-xs text-muted-foreground">Otherwise, you will manage event Operations yourself.</p></div><Switch checked={planForm.shareManagerOperations} onCheckedChange={(checked) => setPlanForm((form) => ({ ...form, shareManagerOperations: checked }))} /></div></div></div>{notice && <p role="status" className="mt-4 rounded-md bg-sheraton-gold/20 p-3 text-sm text-sheraton-navy-text">{notice}</p>}<Button disabled={isSavingPlan || isUploading} onClick={() => void submitPlan()} className="w-full mt-4 bg-sheraton-gold hover:bg-sheraton-gold/90 text-sheraton-gold-foreground">{isSavingPlan ? "Saving..." : editingPlanId ? "Update Event Proposal" : "Create Event Proposal"}</Button></div>
+          <div className="bg-card rounded-lg shadow-md p-6"><h4 className="text-lg font-semibold text-sheraton-navy-text mb-4">Quick Event Creation</h4><div className="grid md:grid-cols-2 gap-4"><div><label className="block text-sm font-medium mb-2">Event Title</label><Input value={planForm.title} onChange={(event) => setPlanForm((form) => ({ ...form, title: event.target.value }))} placeholder="Enter event name" /></div><div><label className="block text-sm font-medium mb-2">Event date</label><Input type="date" value={planForm.eventDate} onChange={(event) => setPlanForm((form) => ({ ...form, eventDate: event.target.value }))} /></div><div><label className="block text-sm font-medium mb-2">Start time</label><Input type="time" value={planForm.startTime} onChange={(event) => setPlanForm((form) => ({ ...form, startTime: event.target.value }))} /></div><div><label className="block text-sm font-medium mb-2">End time</label><Input type="time" value={planForm.endTime} onChange={(event) => setPlanForm((form) => ({ ...form, endTime: event.target.value }))} /></div><div><label className="block text-sm font-medium mb-2">Event category</label><Input value={planForm.category} onChange={(event) => setPlanForm((form) => ({ ...form, category: event.target.value }))} placeholder="e.g. Conference, Celebration" /></div><div><label className="block text-sm font-medium mb-2">Hotel facility</label><Select value={planForm.facilityId} onValueChange={(facilityId) => setPlanForm((form) => ({ ...form, facilityId }))}><SelectTrigger><SelectValue placeholder="Choose a venue facility" /></SelectTrigger><SelectContent>{facilities.map((facility) => <SelectItem key={facility.id} value={facility.id}>{facility.name}</SelectItem>)}</SelectContent></Select></div><div><label className="block text-sm font-medium mb-2">Expected guests</label><Input type="number" min="1" value={planForm.expectedGuests} onChange={(event) => setPlanForm((form) => ({ ...form, expectedGuests: event.target.value }))} placeholder="Number of guests" /></div><div className="flex items-center gap-5 rounded-md border p-3"><label className="flex items-center gap-2"><input type="radio" name="event-entry-type" checked={planForm.entryType === "free"} disabled={isEntryFeeLocked} onChange={() => setPlanForm((form) => ({ ...form, entryType: "free", entryFee: "" }))} />Free entry</label><label className="flex items-center gap-2"><input type="radio" name="event-entry-type" checked={planForm.entryType === "paid"} disabled={isEntryFeeLocked} onChange={() => setPlanForm((form) => ({ ...form, entryType: "paid" }))} />Paid entry</label></div>{planForm.entryType === "paid" && <div><label className="block text-sm font-medium mb-2">Entry fee (UGX)</label><Input type="number" min="0.01" step="0.01" disabled={isEntryFeeLocked} value={planForm.entryFee} onChange={(event) => setPlanForm((form) => ({ ...form, entryFee: event.target.value }))} placeholder="Amount per attendee" /></div>}<div><label className="block text-sm font-medium mb-2">Proposer name</label><Input value={planForm.contactName} onChange={(event) => setPlanForm((form) => ({ ...form, contactName: event.target.value }))} placeholder="Your name" required /></div><div><label className="block text-sm font-medium mb-2">Contact email</label><Input type="email" value={planForm.contactEmail} onChange={(event) => setPlanForm((form) => ({ ...form, contactEmail: event.target.value }))} placeholder="you@example.com" required /></div><div><label className="block text-sm font-medium mb-2">Contact phone</label><Input type="tel" value={planForm.contactPhone} onChange={(event) => setPlanForm((form) => ({ ...form, contactPhone: event.target.value }))} placeholder="Phone number" /></div><div className="md:col-span-2"><label className="block text-sm font-medium mb-2">Event Description</label><Textarea value={planForm.description} onChange={(event) => setPlanForm((form) => ({ ...form, description: event.target.value }))} placeholder="Describe your event" /></div><div className="md:col-span-2"><label className="block text-sm font-medium mb-2">About this event</label><Textarea rows={6} value={planForm.about} onChange={(event) => setPlanForm((form) => ({ ...form, about: event.target.value }))} placeholder="More detail shown on the event page" /></div><div className="md:col-span-2"><label className="block text-sm font-medium mb-2">Event poster (optional)</label><Input type="file" accept="image/*" disabled={isUploading} onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void uploadPlanImage(file); event.currentTarget.value = ""; }} />{isUploading && <p className="mt-1 text-sm text-muted-foreground">Uploading poster…</p>}{planForm.imageUrl && <img src={planForm.imageUrl} alt="Event poster preview" className="mt-3 h-40 w-full rounded-lg object-cover" />}</div><div className="md:col-span-2 space-y-3"><div className="flex items-center justify-between"><div><span className="text-sm font-medium">Private event</span><p className="text-xs text-muted-foreground">Private events stay out of Hotel Events.</p></div><Switch checked={planForm.isPrivate} onCheckedChange={(checked) => setPlanForm((form) => ({ ...form, isPrivate: checked }))} /></div><div className="flex items-center justify-between"><div><span className="text-sm font-medium">Give the hotel manager Operations access</span><p className="text-xs text-muted-foreground">Otherwise, you will manage event Operations yourself.</p></div><Switch checked={planForm.shareManagerOperations} onCheckedChange={(checked) => setPlanForm((form) => ({ ...form, shareManagerOperations: checked }))} /></div></div></div>{notice && <p role="status" className="mt-4 rounded-md bg-sheraton-gold/20 p-3 text-sm text-sheraton-navy-text">{notice}</p>}<Button disabled={isSavingPlan || isUploading} onClick={() => void submitPlan()} className="w-full mt-4 bg-sheraton-gold hover:bg-sheraton-gold/90 text-sheraton-gold-foreground">{isSavingPlan ? "Saving..." : isEditingApprovedPlan ? "Send changes for approval" : editingPlanId ? "Update Event Proposal" : "Create Event Proposal"}</Button>{isEntryFeeLocked && <p className="mt-2 text-sm text-muted-foreground">The entry fee can't be changed after approval.</p>}{editingPlanId && <Button variant="outline" className="w-full mt-2" onClick={cancelPlanEdit}>Cancel edit</Button>}</div>
         </div>
       )}
     </div>
